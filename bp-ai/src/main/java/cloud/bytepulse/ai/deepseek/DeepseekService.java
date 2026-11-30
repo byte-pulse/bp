@@ -4,11 +4,11 @@ import cloud.bytepulse.common.core.util.ReqUtils;
 import cloud.bytepulse.security.Auths;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
-import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.advisor.SessionAdvisors;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
@@ -236,13 +236,15 @@ public class DeepseekService {
 
     private final ChatClient chatClient;
 
-    private final ChatMemory chatMemory;
+    private final SessionService sessionService; // 替换 ChatMemory
 
-    public DeepseekService(ChatClient.Builder builder, BPTools bpTools, ChatMemory chatMemory) {
-        this.chatMemory = chatMemory;
+    public DeepseekService(ChatClient.Builder builder, BPTools bpTools, SessionService sessionService) {
+        this.sessionService = sessionService;
         this.chatClient = builder
                 .defaultSystem(systemPrompt)
                 .defaultTools(bpTools)
+                // 在构建时挂载 SessionAdvisors，使其对所有调用生效
+                .defaultAdvisors(SessionAdvisors.builder(sessionService).build())
                 .build();
     }
 
@@ -277,8 +279,7 @@ public class DeepseekService {
         // 构建单次请求的 DeepSeek 选项：开启思考模式
         return chatClient.prompt()
                 .user(message)
-                .advisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
-                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, chatId))
+                .advisors(SessionAdvisors.session(chatId))
                 .toolContext(Map.of("userId", userId, "ip", ip))
                 .stream()
                 .content();
