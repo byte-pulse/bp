@@ -8,8 +8,8 @@ organized as "layered modules + configuration-driven", ready to serve as a backe
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-25-orange.svg)](https://openjdk.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1.2-6DB33F.svg)](https://spring.io/projects/spring-boot)
-[![Spring AI](https://img.shields.io/badge/Spring%20AI-2.0.0-1B6B4A.svg)](https://spring.io/projects/spring-ai)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.2.0-6DB33F.svg)](https://spring.io/projects/spring-boot)
+[![Spring AI](https://img.shields.io/badge/Spring%20AI-2.1.0-1B6B4A.svg)](https://spring.io/projects/spring-ai)
 [![MyBatis-Plus](https://img.shields.io/badge/MyBatis--Plus-3.5.17-red.svg)](https://baomidou.com/)
 [![Redis](https://img.shields.io/badge/Redis-6.0%2B-DC382D.svg)](https://redis.io/)
 [![MinIO](https://img.shields.io/badge/MinIO-SDK%209.0.3-C72E49.svg)](https://min.io/)
@@ -28,7 +28,7 @@ organized as "layered modules + configuration-driven", ready to serve as a backe
 - Entry point: `cloud.bytepulse.BootApplication` (module `bp-app`)
 - Default port: `19420`, context path: `/`
 - Application name: `byte-pulse`
-- Tech baseline: Java 25 · Spring Boot 4.1.2 · Spring AI 2.0.0 · MyBatis-Plus 3.5.17
+- Tech baseline: Java 25 · Spring Boot 4.2.0 · Spring AI 2.1.0 · MyBatis-Plus 3.5.17
 
 ---
 
@@ -77,8 +77,9 @@ organized as "layered modules + configuration-driven", ready to serve as a backe
   business error codes.
 - **API call logging** — automatic request/response body capture, JSON masking, `traceId` and `timestamp` injected into
   responses, operation logs (type + description) persisted to `sys_log`.
-- **AI chat assistant** — DeepSeek via Spring AI: blocking and SSE streaming endpoints, multi-turn memory persisted
-  through a JDBC chat-memory repository, and tool calling for current-user status, runtime/system metrics and weather.
+- **AI chat assistant** — DeepSeek via Spring AI: blocking and SSE streaming endpoints, multi-turn sessions persisted
+  through the Session API's JDBC repository, and tool calling for test mode, demo data, current-user status, current
+  time, runtime/system metrics and weather.
 - **Rich infrastructure** — dynamic datasource (Druid + MyBatis-Plus), prefix-aware Redis serialization, virtual
   threads, SpringDoc, all Actuator endpoints, RabbitMQ (with a delay-queue sample).
 
@@ -89,8 +90,8 @@ organized as "layered modules + configuration-driven", ready to serve as a backe
 | Category       | Component                | Version        | Notes                                   |
 |----------------|--------------------------|----------------|-----------------------------------------|
 | Language       | Java                     | 25             | `java.version=25`                       |
-| Framework      | Spring Boot              | 4.1.2          | Virtual threads enabled                 |
-| AI             | Spring AI (DeepSeek)     | 2.0.0          | Chat client, streaming, tool calling    |
+| Framework      | Spring Boot              | 4.2.0          | Virtual threads enabled                 |
+| AI             | Spring AI (DeepSeek)     | 2.1.0          | Chat client, streaming, tools, sessions |
 | Security       | Spring Security          | Boot BOM       | JWT stateless auth                      |
 | ORM            | MyBatis-Plus             | 3.5.17         | `mybatis-plus-spring-boot4-starter`     |
 | Datasource     | dynamic-datasource       | 4.5.0          | master / slave                          |
@@ -163,7 +164,7 @@ Wiring notes:
   automatic `snake_case ↔ camelCase` mapping;
 - External components (Redis / MinIO / MQ) are configured through the `bp.app.*` prefix plus per-environment YAML;
 - The `bp-ai` module is auto-configured by the Spring AI starters; the DeepSeek key comes from the `DEEPSEEK_API_KEY`
-  environment variable and chat memory is persisted through the JDBC repository.
+  environment variable and session memory is persisted through the Session API's JDBC repository.
 
 ### Key Class Index
 
@@ -329,8 +330,8 @@ Logging uses Log4j2 (`log4j2-spring.xml`) and writes to the `.logs/` directory p
 | Property                                                  | Default               | Description                                              |
 |-----------------------------------------------------------|-----------------------|----------------------------------------------------------|
 | `spring.ai.deepseek.api-key`                              | `${DEEPSEEK_API_KEY}` | DeepSeek API key, resolved from the environment variable |
-| `spring.ai.chat.memory.repository.jdbc.platform`          | `mysql`               | SQL dialect of the chat-memory repository                |
-| `spring.ai.chat.memory.repository.jdbc.initialize-schema` | `always`              | Creates the chat-memory table automatically on startup   |
+| `spring.ai.session.repository.jdbc.platform`              | `mysql`               | SQL dialect of the session repository                    |
+| `spring.ai.session.repository.jdbc.initialize-schema`     | `always`              | Creates the session tables automatically on startup      |
 
 ---
 
@@ -524,15 +525,22 @@ codes, preventing conflicts at the source.
 
 ### AI Chat Assistant
 
-`DeepseekService` (`bp-ai`) builds a Spring AI `ChatClient` with a fixed system prompt and the `BPTools` tool set;
-conversation state is stored by the JDBC `ChatMemory` repository keyed by `chatId`.
+`DeepseekService` (`bp-ai`) builds a Spring AI `ChatClient` with a fixed system prompt and the `BPTools` tool set.
+Multi-turn sessions are maintained by the Spring AI Session API (`spring-ai-session-advisor` +
+`spring-ai-starter-model-session-jdbc`): `SessionAdvisors` is registered at build time via `defaultAdvisors`, and the
+streaming endpoint binds a concrete session with `SessionAdvisors.session(chatId)`; session data is persisted by the
+JDBC repository (`SessionService`).
 
 - `POST /ai/generate` returns the whole answer as a string;
 - `POST /ai/generateStream` subscribes to a `Flux<String>` and relays chunks as SSE events named `message`; each
   chunk is JSON-encoded so the leading space after `data:` is not swallowed (code-block indentation survives).
   Failures emit an `error` event and close the emitter; client disconnect or timeout disposes the subscription;
-- `BPTools` exposes three read-only `@Tool` functions: current user status, runtime/system metrics (OSHI) and weather
-  (wttr.in, resolved from the caller IP when no city is given). The tool context carries `userId` and `ip`;
+- `BPTools` exposes seven `@Tool` functions: test-mode query, daily order count, partner companies, current user
+  status, current time, runtime/system metrics (OSHI + JVM) and weather (wttr.in, resolved from the caller IP when no
+  city is given);
+- Test mode is hard-coded to `true`, while the daily order count and partner companies return fixed / pseudo-random
+  demo data that does not represent real business data;
+- The tool context carries `userId` and `ip` for the user-status and weather tools;
 - Both chat endpoints are rate-limited (`@RequestLimit(count = 10, time = 8000)`) and require authentication.
 
 ---
@@ -550,8 +558,9 @@ conversation state is stored by the JDBC `ChatMemory` repository keyed by `chatI
 > `sys_log` adds `operate` (operation type) and `description` (operation description) columns, populated by
 > `@BpLogging`.
 
-The `bp-ai` module uses Spring AI's JDBC chat-memory repository, which creates and maintains its own table
-automatically (`spring.ai.chat.memory.repository.jdbc.initialize-schema: always`), so it is not part of `init.sql`.
+The `bp-ai` module uses Spring AI's JDBC session repository (`SessionService`), whose `AI_SESSION` /
+`AI_SESSION_INDEX` / `AI_SESSION_EVENT` tables are created and maintained automatically
+(`spring.ai.session.repository.jdbc.initialize-schema: always`), so they are not part of `init.sql`.
 
 Mappers use MyBatis-Plus `BaseMapper<T>` with automatic snake_case column ↔ camelCase property mapping.
 
@@ -561,19 +570,19 @@ Mappers use MyBatis-Plus `BaseMapper<T>` with automatic snake_case column ↔ ca
 
 To keep docs consistent with the code, current status of the following features is:
 
-| Feature                                                 | Status                                                                                                                                                                                                                       |
-|---------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Auth / captcha / rate limiting / unified exceptions     | ✅ Implemented and wired                                                                                                                                                                                                     |
-| File upload / access                                    | ✅ Services and MinIO wrapper implemented; access and upload (test) endpoints exposed                                                                                                                                        |
-| API call logging (`sys_log`)                            | ✅ Implemented and wired: `LoggingFilter` captures request/response bodies, masks, injects `traceId`/`timestamp`, and persists to `sys_log` asynchronously (`BootApplication` enables `@EnableAsync`)                        |
-| `@Pageable` doc pagination params                       | ✅ Implemented (affects SpringDoc only)                                                                                                                                                                                      |
-| `@BpLogging` annotation and `OperateEnum`               | ✅ Implemented; endpoints must be explicitly annotated to be logged                                                                                                                                                          |
-| `traceId` / `timestamp` response fields                 | ✅ Injected by `LoggingFilter`                                                                                                                                                                                               |
-| Method-level authorization (`@PreAuthorize`)            | ✅ `@EnableMethodSecurity` enabled, usable for method authorization                                                                                                                                                          |
-| Permission system (roles / permission points)           | 🚧 `LoginUser.permissions` support is ready, but the permission data source is a TODO (currently empty, so `@PreAuthorize` has no actual permission data)                                                                    |
-| Third-party API signature auth (HMAC/Nonce anti-replay) | 🚧 Foundations ready: `CryptoUtils` (RSA/AES/SHA/HMAC) and the `bp.app.external-api` config placeholder; the `api_credentials` table/entity were removed and the signature-verification filter/aspect is not implemented yet |
-| RabbitMQ (`bp-mq`)                                      | ✅ Includes a simple sample: `JacksonJsonMessageConverter` conversion, DLX + TTL delay queue (`RabbitConfig` / `DelayQueue`)                                                                                                 |
-| AI assistant (`bp-ai`)                                  | ✅ Implemented: DeepSeek chat (blocking + SSE streaming), JDBC-backed multi-turn memory, tool calling (current user / system info / weather) and a debug page at `/chat.html`                                                |
+| Feature                                                 | Status                                                                                                                                                                                                                                        |
+|---------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Auth / captcha / rate limiting / unified exceptions     | ✅ Implemented and wired                                                                                                                                                                                                                      |
+| File upload / access                                    | ✅ Services and MinIO wrapper implemented; access and upload (test) endpoints exposed                                                                                                                                                         |
+| API call logging (`sys_log`)                            | ✅ Implemented and wired: `LoggingFilter` captures request/response bodies, masks, injects `traceId`/`timestamp`, and persists to `sys_log` asynchronously (`BootApplication` enables `@EnableAsync`)                                         |
+| `@Pageable` doc pagination params                       | ✅ Implemented (affects SpringDoc only)                                                                                                                                                                                                       |
+| `@BpLogging` annotation and `OperateEnum`               | ✅ Implemented; endpoints must be explicitly annotated to be logged                                                                                                                                                                           |
+| `traceId` / `timestamp` response fields                 | ✅ Injected by `LoggingFilter`                                                                                                                                                                                                                |
+| Method-level authorization (`@PreAuthorize`)            | ✅ `@EnableMethodSecurity` enabled, usable for method authorization                                                                                                                                                                           |
+| Permission system (roles / permission points)           | 🚧 `LoginUser.permissions` support is ready, but the permission data source is a TODO (currently empty, so `@PreAuthorize` has no actual permission data)                                                                                     |
+| Third-party API signature auth (HMAC/Nonce anti-replay) | 🚧 Foundations ready: `CryptoUtils` (RSA/AES/SHA/HMAC) and the `bp.app.external-api` config placeholder; the `api_credentials` table/entity were removed and the signature-verification filter/aspect is not implemented yet                  |
+| RabbitMQ (`bp-mq`)                                      | ✅ Includes a simple sample: `JacksonJsonMessageConverter` conversion, DLX + TTL delay queue (`RabbitConfig` / `DelayQueue`)                                                                                                                  |
+| AI assistant (`bp-ai`)                                  | ✅ Implemented: DeepSeek chat (blocking + SSE streaming), multi-turn sessions through the Session API (JDBC persistence), tool calling (test mode / demo data / current user / time / system info / weather) and a debug page at `/chat.html` |
 
 Before wiring up the reserved chains above, do not describe them as production-ready features in external materials.
 
